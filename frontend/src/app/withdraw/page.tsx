@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useReducer } from "react";
-import { useWallet } from "@/components/WalletProvider";
+import { useWizardFlow } from "@/lib/useWizardFlow";
 import {
   buildContractCall,
   submitTransaction,
@@ -142,11 +142,14 @@ interface NoteResult {
 }
 
 export default function WithdrawPage() {
-  const { address, signTransaction } = useWallet();
   const { toast } = useToast();
-  const [step, setStep] = useState<WithdrawStep>("idle");
-  const [proofStage, setProofStage] = useState<ProofStage | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const wizard = useWizardFlow({
+    steps: PROGRESS_STEPS,
+    labels: STEP_LABELS,
+    requireWallet: true,
+  });
+  const { address, signTransaction } = wizard.wallet;
+  const { isLoading } = wizard;
   const [selectedCommitments, setSelectedCommitments] = useState<Set<string>>(
     new Set(),
   );
@@ -466,203 +469,205 @@ export default function WithdrawPage() {
     const wasPartial = !!partialNote && BigInt(changeAfterPartial) > BigInt(0);
     const poolId = selectedNotes[0].poolId || POOL_CONTRACT_ID;
 
-    setIsLoading(true);
-    setStep("idle");
-
     const results: NoteResult[] = selectedNotes.map((note) => ({
       note,
       status: "pending",
     }));
     setBatchResults([...results]);
 
-    try {
-      // Build proof inputs for all notes in batch.
-      const proofInputsArray = [];
-      const changeNotes: ShieldedNote[] = [];
+    await wizard.run(
+      async ({ setStep }) => {
+        try {
+          // Build proof inputs for all notes in batch.
+          const proofInputsArray = [];
+          const changeNotes: ShieldedNote[] = [];
 
-      setStep("checking_nullifier");
-      // Verify all nullifiers are not yet used (batch-level check).
-      for (const note of selectedNotes) {
-        const nullifierHash = await computeNullifierHash(note.nullifier);
-        const nullifierHashClean = nullifierHash.replace(/^0x/, "");
-        const isUsed = await queryContract(poolId, "is_nullifier_used", [
-          StellarSdk.xdr.ScVal.scvBytes(Buffer.from(nullifierHashClean, "hex")),
-        ]);
-        if (isUsed && StellarSdk.scValToNative(isUsed) === true) {
-          throw new Error(`Note ${selectedNotes.indexOf(note) + 1} has already been withdrawn.`);
-        }
-      }
-
-      setStep("building_tree");
-      // Build merkle tree once for all notes.
-      const rootVal = await queryContract(poolId, "get_root");
-      if (!rootVal) throw new Error("No deposits in this pool yet.");
-      const rootBytes = StellarSdk.scValToNative(rootVal) as Buffer;
-      const onChainRoot = "0x" + Buffer.from(rootBytes).toString("hex");
-
-      const chainCommitments = await fetchCommitmentsFromChain(poolId);
-      let commitments: string[];
-      if (chainCommitments && chainCommitments.length > 0) {
-        commitments = chainCommitments;
-      } else {
-        await syncDepositsFromChain(poolId);
-        commitments = getAllCommitments(poolId);
-        if (commitments.length === 0) {
-          throw new Error("Couldn't load the pool's deposit history. Use \"Re-sync from network\" below and try again.");
-        }
-      }
-
-      // Prepare all change notes and proof inputs upfront.
-      for (const note of selectedNotes) {
-        const noteValue = BigInt(note.amount);
-        const payout = BigInt(payoutFor(note));
-        if (payout < BigInt(0) || payout > noteValue) {
-          throw new Error(`Note worth ${formatAmount(note.amount)} can't withdraw ${formatAmount(payout.toString())}.`);
-        }
-        const changeValue = (noteValue - payout).toString();
-
-        // Determine recipient for this note.
-        const noteRecipient = defaultRecipient;
-
-        if (getUsdcSacId() && payout > BigInt(0)) {
-          if (noteRecipient === address) {
-            await ensureUsdcTrustline(address!, signTransaction);
-          } else if (!(await hasUsdcTrustline(noteRecipient))) {
-            throw new Error(`Recipient ${truncateMiddle(noteRecipient, 6, 4)} can't receive USDC — ask them to add a trustline.`);
+          setStep("checking_nullifier");
+          // Verify all nullifiers are not yet used (batch-level check).
+          for (const note of selectedNotes) {
+            const nullifierHash = await computeNullifierHash(note.nullifier);
+            const nullifierHashClean = nullifierHash.replace(/^0x/, "");
+            const isUsed = await queryContract(poolId, "is_nullifier_used", [
+              StellarSdk.xdr.ScVal.scvBytes(Buffer.from(nullifierHashClean, "hex")),
+            ]);
+            if (isUsed && StellarSdk.scValToNative(isUsed) === true) {
+              throw new Error(`Note ${selectedNotes.indexOf(note) + 1} has already been withdrawn.`);
+            }
           }
+
+          setStep("building_tree");
+          // Build merkle tree once for all notes.
+          const rootVal = await queryContract(poolId, "get_root");
+          if (!rootVal) throw new Error("No deposits in this pool yet.");
+          const rootBytes = StellarSdk.scValToNative(rootVal) as Buffer;
+          const onChainRoot = "0x" + Buffer.from(rootBytes).toString("hex");
+
+          const chainCommitments = await fetchCommitmentsFromChain(poolId);
+          let commitments: string[];
+          if (chainCommitments && chainCommitments.length > 0) {
+            commitments = chainCommitments;
+          } else {
+            await syncDepositsFromChain(poolId);
+            commitments = getAllCommitments(poolId);
+            if (commitments.length === 0) {
+              throw new Error("Couldn't load the pool's deposit history. Use \"Re-sync from network\" below and try again.");
+            }
+          }
+
+          // Prepare all change notes and proof inputs upfront.
+          for (const note of selectedNotes) {
+            const noteValue = BigInt(note.amount);
+            const payout = BigInt(payoutFor(note));
+            if (payout < BigInt(0) || payout > noteValue) {
+              throw new Error(`Note worth ${formatAmount(note.amount)} can't withdraw ${formatAmount(payout.toString())}.`);
+            }
+            const changeValue = (noteValue - payout).toString();
+
+            // Determine recipient for this note.
+            const noteRecipient = defaultRecipient;
+
+            if (getUsdcSacId() && payout > BigInt(0)) {
+              if (noteRecipient === address) {
+                await ensureUsdcTrustline(address!, signTransaction);
+              } else if (!(await hasUsdcTrustline(noteRecipient))) {
+                throw new Error(`Recipient ${truncateMiddle(noteRecipient, 6, 4)} can't receive USDC — ask them to add a trustline.`);
+              }
+            }
+
+            const merkle = await buildMerkleTree(commitments, note.leafIndex);
+            if (merkle.root.toLowerCase() !== onChainRoot.toLowerCase()) {
+              throw new Error("Your local data is out of sync with the network. Use \"Re-sync from network\" below and try again.");
+            }
+
+            const recipientHash = await computeRecipientHash(noteRecipient);
+            const changeNote = await buildChangeNote(poolId, changeValue, note.asset);
+            changeNotes.push(changeNote);
+
+            proofInputsArray.push({
+              nullifier: note.nullifier,
+              secret: note.secret,
+              amount: note.amount,
+              withdrawAmount: payoutFor(note),
+              changeNullifier: changeNote.nullifier,
+              changeSecret: changeNote.secret,
+              changeCommitment: changeNote.commitment,
+              root: onChainRoot,
+              nullifierHash: await computeNullifierHash(note.nullifier),
+              recipientHash,
+              pathSiblings: merkle.pathSiblings,
+              pathBits: merkle.pathBits,
+            });
+          }
+
+          // Generate all proofs in parallel.
+          setStep("generating_proof");
+          const proofs = await proveWithdrawalBatch(proofInputsArray, (_noteIdx, stage) => {
+            setStep("generating_proof", PROOF_STAGE_LABELS[stage]);
+          });
+
+          // Save all change notes before submission.
+          for (const changeNote of changeNotes) {
+            await saveNote(changeNote);
+          }
+
+          setStep("signing");
+          // Build and sign batch call if multiple notes, or single call if one note.
+          const recipients = selectedNotes.map(() => defaultRecipient);
+
+          let txHash: string;
+          if (selectedNotes.length === 1) {
+            // Single withdrawal: use withdraw() contract method.
+            const tx = await buildContractCall(
+              poolId,
+              "withdraw",
+              [
+                StellarSdk.nativeToScVal(recipients[0], { type: "address" }),
+                StellarSdk.xdr.ScVal.scvBytes(Buffer.from(proofs[0].publicInputs, "hex")),
+                StellarSdk.xdr.ScVal.scvBytes(Buffer.from(proofs[0].proof, "hex")),
+              ],
+              address!,
+            );
+            const signedXdr = await signTransaction(tx.toXDR());
+            setStep("submitting");
+            txHash = await submitTransaction(signedXdr);
+          } else {
+            // Batch withdrawal: use withdraw_batch() contract method.
+            const recipientScVals = recipients.map((r) =>
+              StellarSdk.nativeToScVal(r, { type: "address" }),
+            );
+            const publicInputsVec = proofs.map((p) =>
+              StellarSdk.xdr.ScVal.scvBytes(Buffer.from(p.publicInputs, "hex")),
+            );
+            const proofVec = proofs.map((p) =>
+              StellarSdk.xdr.ScVal.scvBytes(Buffer.from(p.proof, "hex")),
+            );
+
+            const tx = await buildContractCall(
+              poolId,
+              "withdraw_batch",
+              [
+                StellarSdk.xdr.ScVal.scvVec(recipientScVals),
+                StellarSdk.xdr.ScVal.scvVec(publicInputsVec),
+                StellarSdk.xdr.ScVal.scvVec(proofVec),
+              ],
+              address!,
+            );
+            const signedXdr = await signTransaction(tx.toXDR());
+            setStep("submitting");
+            txHash = await submitTransaction(signedXdr);
+          }
+
+          // Mark notes spent and resolve pending indices.
+          for (const note of selectedNotes) {
+            markNoteSpent(note.commitment);
+          }
+          await resolvePendingLeafIndexes();
+
+          // Update results to success.
+          setBatchResults(
+            selectedNotes.map((note) => ({
+              note,
+              status: "done" as const,
+              txHash,
+            })),
+          );
+
+          setSelectedCommitments(new Set());
+          setCustomRecipients(new Map());
+
+          const done = selectedNotes.length;
+          if (wasPartial && selectedNotes.length === 1) {
+            toast(
+              `Withdrew ${formatAmount(partialStroops)} — ${formatAmount(changeAfterPartial)} re-shielded into a new note.`,
+              "success",
+            );
+          } else {
+            toast(
+              `${done} note${done > 1 ? "s" : ""} withdrawn successfully in one transaction!`,
+              "success",
+            );
+          }
+        } catch (err) {
+          const msg = friendlyError(err);
+          wizard.setError(msg);
+          toast(`Batch withdrawal failed: ${msg}`, "error");
+          setBatchResults(
+            selectedNotes.map((note) => ({
+              note,
+              status: "error" as const,
+              error: msg,
+            })),
+          );
         }
-
-        const merkle = await buildMerkleTree(commitments, note.leafIndex);
-        if (merkle.root.toLowerCase() !== onChainRoot.toLowerCase()) {
-          throw new Error("Your local data is out of sync with the network. Use \"Re-sync from network\" below and try again.");
-        }
-
-        const recipientHash = await computeRecipientHash(noteRecipient);
-        const changeNote = await buildChangeNote(poolId, changeValue, note.asset);
-        changeNotes.push(changeNote);
-
-        proofInputsArray.push({
-          nullifier: note.nullifier,
-          secret: note.secret,
-          amount: note.amount,
-          withdrawAmount: payoutFor(note),
-          changeNullifier: changeNote.nullifier,
-          changeSecret: changeNote.secret,
-          changeCommitment: changeNote.commitment,
-          root: onChainRoot,
-          nullifierHash: await computeNullifierHash(note.nullifier),
-          recipientHash,
-          pathSiblings: merkle.pathSiblings,
-          pathBits: merkle.pathBits,
-        });
-      }
-
-      // Generate all proofs in parallel.
-      setStep("generating_proof");
-      setProofStage(null);
-      const proofs = await proveWithdrawalBatch(proofInputsArray, (noteIdx, stage) => {
-        setProofStage(stage);
-      });
-      setProofStage(null);
-
-      // Save all change notes before submission.
-      for (const changeNote of changeNotes) {
-        await saveNote(changeNote);
-      }
-
-      setStep("signing");
-      // Build and sign batch call if multiple notes, or single call if one note.
-      const recipients = selectedNotes.map((note) => defaultRecipient);
-
-      let txHash: string;
-      if (selectedNotes.length === 1) {
-        // Single withdrawal: use withdraw() contract method.
-        const tx = await buildContractCall(
-          poolId,
-          "withdraw",
-          [
-            StellarSdk.nativeToScVal(recipients[0], { type: "address" }),
-            StellarSdk.xdr.ScVal.scvBytes(Buffer.from(proofs[0].publicInputs, "hex")),
-            StellarSdk.xdr.ScVal.scvBytes(Buffer.from(proofs[0].proof, "hex")),
-          ],
-          address!,
-        );
-        const signedXdr = await signTransaction(tx.toXDR());
-        setStep("submitting");
-        txHash = await submitTransaction(signedXdr);
-      } else {
-        // Batch withdrawal: use withdraw_batch() contract method.
-        const recipientScVals = recipients.map((r) =>
-          StellarSdk.nativeToScVal(r, { type: "address" }),
-        );
-        const publicInputsVec = proofs.map((p) =>
-          StellarSdk.xdr.ScVal.scvBytes(Buffer.from(p.publicInputs, "hex")),
-        );
-        const proofVec = proofs.map((p) =>
-          StellarSdk.xdr.ScVal.scvBytes(Buffer.from(p.proof, "hex")),
-        );
-
-        const tx = await buildContractCall(
-          poolId,
-          "withdraw_batch",
-          [
-            StellarSdk.xdr.ScVal.scvVec(recipientScVals),
-            StellarSdk.xdr.ScVal.scvVec(publicInputsVec),
-            StellarSdk.xdr.ScVal.scvVec(proofVec),
-          ],
-          address!,
-        );
-        const signedXdr = await signTransaction(tx.toXDR());
-        setStep("submitting");
-        txHash = await submitTransaction(signedXdr);
-      }
-
-      // Mark notes spent and resolve pending indices.
-      for (const note of selectedNotes) {
-        markNoteSpent(note.commitment);
-      }
-      await resolvePendingLeafIndexes();
-
-      // Update results to success.
-      setBatchResults(
-        selectedNotes.map((note) => ({
-          note,
-          status: "done" as const,
-          txHash,
-        })),
-      );
-
-      setSelectedCommitments(new Set());
-      setCustomRecipients(new Map());
-
-      const done = selectedNotes.length;
-      if (wasPartial && selectedNotes.length === 1) {
-        toast(
-          `Withdrew ${formatAmount(partialStroops)} — ${formatAmount(changeAfterPartial)} re-shielded into a new note.`,
-          "success",
-        );
-      } else {
-        toast(
-          `${done} note${done > 1 ? "s" : ""} withdrawn successfully in one transaction!`,
-          "success",
-        );
-      }
-    } catch (err) {
-      const msg = friendlyError(err);
-      toast(`Batch withdrawal failed: ${msg}`, "error");
-      setBatchResults(
-        selectedNotes.map((note) => ({
-          note,
-          status: "error" as const,
-          error: msg,
-        })),
-      );
-    }
-
-    setStep("idle");
-    setIsLoading(false);
-    setPartialAmount("");
-    refresh();
+      },
+      {
+        initialStep: "idle",
+        onFinally: () => {
+          setPartialAmount("");
+          refresh();
+        },
+      },
+    );
   }
 
   async function handleClearCacheAndResync() {
@@ -671,23 +676,24 @@ export default function WithdrawPage() {
       toast("Pool address is missing.", "error");
       return;
     }
-    setIsLoading(true);
-    try {
-      clearDeposits(poolId);
-      toast("Reloading deposit history from the network…");
-      const synced = await syncDepositsFromChain(poolId);
-      toast(
-        `Synced ${synced} deposit${synced !== 1 ? "s" : ""} — try your withdrawal again.`,
-        "success",
-      );
-    } catch (err) {
-      toast(`Couldn't re-sync — ${friendlyError(err)}`, "error");
-    } finally {
-      setIsLoading(false);
-    }
+    await wizard.run(async () => {
+      try {
+        clearDeposits(poolId);
+        toast("Reloading deposit history from the network…");
+        const synced = await syncDepositsFromChain(poolId);
+        toast(
+          `Synced ${synced} deposit${synced !== 1 ? "s" : ""} — try your withdrawal again.`,
+          "success",
+        );
+      } catch (err) {
+        const msg = friendlyError(err);
+        wizard.setError(msg);
+        toast(`Couldn't re-sync — ${msg}`, "error");
+      }
+    });
   }
 
-  if (!address) {
+  if (wizard.wallet.isGated) {
     return (
       <ConnectGate
         title="Withdraw"
@@ -1000,7 +1006,7 @@ export default function WithdrawPage() {
         )}
 
         {/* Progress for current note */}
-        {isLoading && processingNote && step !== "idle" && (
+        {isLoading && processingNote && wizard.progressProps && (
           <div className="space-y-2">
             {batchResults && batchResults.length > 1 && (
               <p className="text-xs text-zinc-500">
@@ -1009,15 +1015,7 @@ export default function WithdrawPage() {
                 of {batchResults.length}
               </p>
             )}
-            <ProgressSteps
-              label={
-                step === "generating_proof" && proofStage
-                  ? PROOF_STAGE_LABELS[proofStage]
-                  : STEP_LABELS[step]
-              }
-              steps={PROGRESS_STEPS}
-              current={step}
-            />
+            <ProgressSteps {...wizard.progressProps} />
           </div>
         )}
       </div>

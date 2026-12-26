@@ -20,7 +20,7 @@ import {
   buildViewDisclosureProof,
   type ViewDisclosureBundle,
 } from "@/lib/viewDisclosure";
-import type { ProofStage } from "@/lib/prover";
+import { useWizardFlow } from "@/lib/useWizardFlow";
 import { explorerTxUrl, explorerContractUrl } from "@/lib/explorer";
 import { truncateMiddle, formatAmount } from "@/lib/format";
 import { PageShell, PageHeader } from "@/components/ui/Page";
@@ -43,6 +43,13 @@ interface ReportResult {
   error?: string;
 }
 
+const VIEW_PROOF_STEPS = ["executing", "proving"] as const;
+
+const VIEW_PROOF_LABELS = {
+  executing: "Building proof…",
+  proving: "Proving…",
+} as const;
+
 export default function CompliancePage() {
   const [mode, setMode] = useState<Mode>("generate");
   const [selectedCommitments, setSelectedCommitments] = useState<Set<string>>(
@@ -52,16 +59,18 @@ export default function CompliancePage() {
   const [expandedCommitment, setExpandedCommitment] = useState<string | null>(
     null,
   );
-  const [isLoading, setIsLoading] = useState(false);
+  const wizard = useWizardFlow({
+    steps: VIEW_PROOF_STEPS,
+    labels: VIEW_PROOF_LABELS,
+  });
+  const { isLoading, error: viewError } = wizard;
   const { toast } = useToast();
   const [, refresh] = useReducer((x: number) => x + 1, 0);
 
   // Viewing-key mode: a single note at a time, plus the proof bundle it
   // produces for sharing with a chosen verifier.
   const [viewKeyNote, setViewKeyNote] = useState<ShieldedNote | null>(null);
-  const [viewProofStage, setViewProofStage] = useState<ProofStage | null>(null);
   const [viewBundle, setViewBundle] = useState<ViewDisclosureBundle | null>(null);
-  const [viewError, setViewError] = useState<string | null>(null);
 
   useEffect(() => {
     syncSpentNotes().then((n) => {
@@ -89,24 +98,18 @@ export default function CompliancePage() {
     setExpandedCommitment(null);
     setViewKeyNote(null);
     setViewBundle(null);
-    setViewError(null);
+    wizard.reset();
   }
 
   async function handleGenerateViewProof() {
     if (!viewKeyNote) return;
-    setIsLoading(true);
-    setViewError(null);
     setViewBundle(null);
-    setViewProofStage(null);
-    try {
-      const bundle = await buildViewDisclosureProof(viewKeyNote, setViewProofStage);
+    await wizard.run(async ({ setStep }) => {
+      const bundle = await buildViewDisclosureProof(viewKeyNote, (stage) => {
+        setStep(stage);
+      });
       setViewBundle(bundle);
-    } catch (err) {
-      setViewError(friendlyError(err));
-    } finally {
-      setIsLoading(false);
-      setViewProofStage(null);
-    }
+    });
   }
 
   function downloadViewBundle() {
@@ -144,7 +147,6 @@ export default function CompliancePage() {
 
   async function handleRun() {
     if (selectedNotes.length === 0) return;
-    setIsLoading(true);
     setExpandedCommitment(null);
 
     // Seed all results as loading upfront so the accordion renders immediately.
@@ -155,32 +157,32 @@ export default function CompliancePage() {
     setResults(initial);
 
     // Run all reports in parallel; update each slot as it settles.
-    await Promise.allSettled(
-      selectedNotes.map(async (note, i) => {
-        try {
-          const report = await buildComplianceReport(note);
-          setResults((prev) => {
-            const next = [...prev];
-            next[i] = { note, status: "done", report };
-            return next;
-          });
-          if (!report.depositConfirmed) {
-            toast(
-              `Note ${truncateMiddle(note.commitment, 6, 4)}: deposit not found on-chain.`,
-              "info",
-            );
+    await wizard.run(async () => {
+      await Promise.allSettled(
+        selectedNotes.map(async (note, i) => {
+          try {
+            const report = await buildComplianceReport(note);
+            setResults((prev) => {
+              const next = [...prev];
+              next[i] = { note, status: "done", report };
+              return next;
+            });
+            if (!report.depositConfirmed) {
+              toast(
+                `Note ${truncateMiddle(note.commitment, 6, 4)}: deposit not found on-chain.`,
+                "info",
+              );
+            }
+          } catch (err) {
+            setResults((prev) => {
+              const next = [...prev];
+              next[i] = { note, status: "error", error: friendlyError(err) };
+              return next;
+            });
           }
-        } catch (err) {
-          setResults((prev) => {
-            const next = [...prev];
-            next[i] = { note, status: "error", error: friendlyError(err) };
-            return next;
-          });
-        }
-      }),
-    );
-
-    setIsLoading(false);
+        }),
+      );
+    });
   }
 
   function downloadOneTxt(report: ComplianceReport) {
@@ -295,7 +297,7 @@ export default function CompliancePage() {
                       onClick={() => {
                         setViewKeyNote(note);
                         setViewBundle(null);
-                        setViewError(null);
+                        wizard.clearError();
                       }}
                       disabled={isLoading}
                       aria-pressed={selected}
@@ -347,16 +349,8 @@ export default function CompliancePage() {
             </Button>
           )}
 
-          {isLoading && viewProofStage && (
-            <ProgressSteps
-              label={
-                viewProofStage === "executing"
-                  ? "Building proof…"
-                  : "Proving…"
-              }
-              steps={["executing", "proving"]}
-              current={viewProofStage}
-            />
+          {isLoading && wizard.progressProps && (
+            <ProgressSteps {...wizard.progressProps} />
           )}
 
           {viewError && (
@@ -386,7 +380,7 @@ export default function CompliancePage() {
                   variant="outline"
                   onClick={() => {
                     setViewBundle(null);
-                    setViewError(null);
+                    wizard.clearError();
                   }}
                 >
                   Clear

@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { useWallet } from "@/components/WalletProvider";
+import { useWizardFlow } from "@/lib/useWizardFlow";
 import {
   buildContractCall,
   submitTransaction,
@@ -29,7 +29,6 @@ import {
   formatAmountBare,
   usdcToStroops,
 } from "@/lib/format";
-import { friendlyError } from "@/lib/errors";
 import { createInteractiveDeposit, getSep24Transaction, SEP24_COMPLETE_STATUSES, SEP24_FAILURE_STATUSES } from "@/lib/sep24";
 import { PageShell, PageHeader, ConnectGate } from "@/components/ui/Page";
 import { Card } from "@/components/ui/Card";
@@ -148,10 +147,20 @@ function ConfirmDeposit({
   );
 }
 
+const DEPOSIT_STEPS = ["preparing", "submitting"] as const;
+
 export default function DepositPage() {
-  const { address, signTransaction } = useWallet();
   const { toast } = useToast();
-  const [isLoading, setIsLoading] = useState(false);
+  const wizard = useWizardFlow({
+    steps: DEPOSIT_STEPS,
+    requireWallet: true,
+    onError: (msg, err) => {
+      console.error("Deposit error:", err);
+      toast(msg, "error");
+    },
+  });
+  const { address, signTransaction } = wizard.wallet;
+  const { isLoading, isConfirming: showConfirm } = wizard;
   const [sessionNotes, setSessionNotes] = useState<ShieldedNote[]>([]);
   const [copiedKey, setCopiedKey] = useState<string>("");
   const [shareOpenKey, setShareOpenKey] = useState<string>("");
@@ -162,8 +171,6 @@ export default function DepositPage() {
   // deposits into whichever asset this deployment's demo USDC SAC resolves
   // to, same as before multi-asset support existed.
   const assetId = getUsdcSacId();
-  // New UI state for confirmation step
-  const [showConfirm, setShowConfirm] = useState(false);
   const [estimatedFee, setEstimatedFee] = useState<string>("");
   const [pendingTx, setPendingTx] = useState<StellarSdk.Transaction | null>(
     null,
@@ -198,66 +205,65 @@ export default function DepositPage() {
     if (!address || !poolId || !assetId) return;
     if (overrideAmount ? !stroopsValid : !amountValid) return;
 
-    setIsLoading(true);
     setSessionNotes([]);
 
-    try {
-      // --- Pre-sign setup (trustline, faucet) ---
-      const sac = getUsdcSacId();
-      if (sac) {
-        toast("Checking your USDC setup…");
-        await ensureUsdcTrustline(address, signTransaction);
-        const balVal = await queryContract(sac, "balance", [
-          StellarSdk.nativeToScVal(address, { type: "address" }),
-        ]);
-        const balance = balVal
-          ? BigInt(StellarSdk.scValToNative(balVal) as string | number)
-          : BigInt(0);
-        if (balance < BigInt(stroops) && skipTopUp) {
-          throw new Error("Insufficient funds after the on-ramp completed.");
+    await wizard.run(
+      async ({ enterConfirm }) => {
+        // --- Pre-sign setup (trustline, faucet) ---
+        const sac = getUsdcSacId();
+        if (sac) {
+          toast("Checking your USDC setup…");
+          await ensureUsdcTrustline(address, signTransaction);
+          const balVal = await queryContract(sac, "balance", [
+            StellarSdk.nativeToScVal(address, { type: "address" }),
+          ]);
+          const balance = balVal
+            ? BigInt(StellarSdk.scValToNative(balVal) as string | number)
+            : BigInt(0);
+          if (balance < BigInt(stroops) && skipTopUp) {
+            throw new Error("Insufficient funds after the on-ramp completed.");
+          }
+          if (balance < BigInt(stroops)) {
+            toast("Topping up your wallet with test USDC…");
+            await faucetUsdc(address, BigInt(stroops) * BigInt(2) - balance);
+          }
         }
-        if (balance < BigInt(stroops)) {
-          toast("Topping up your wallet with test USDC…");
-          await faucetUsdc(address, BigInt(stroops) * BigInt(2) - balance);
-        }
-      }
 
-      // --- Prepare the note ---
-      // The note's value is hashed into its commitment, so the amount passed to
-      // the contract and the amount inside the commitment have to be the same
-      // string. Both come from `stroops` for exactly that reason.
-      const note = await buildNote(poolId, stroops, assetId);
+        // --- Prepare the note ---
+        // The note's value is hashed into its commitment, so the amount passed to
+        // the contract and the amount inside the commitment have to be the same
+        // string. Both come from `stroops` for exactly that reason.
+        const note = await buildNote(poolId, stroops, assetId);
 
-      // Build the transaction (no signing yet)
-      const tx = await buildContractCall(
-        poolId,
-        "deposit",
-        [
-          StellarSdk.nativeToScVal(address, { type: "address" }),
-          StellarSdk.nativeToScVal(assetId, { type: "address" }),
-          StellarSdk.xdr.ScVal.scvBytes(Buffer.from(note.commitment, "hex")),
-          StellarSdk.nativeToScVal(BigInt(stroops), { type: "i128" }),
-        ],
-        address,
-      );
+        // Build the transaction (no signing yet)
+        const tx = await buildContractCall(
+          poolId,
+          "deposit",
+          [
+            StellarSdk.nativeToScVal(address, { type: "address" }),
+            StellarSdk.nativeToScVal(assetId, { type: "address" }),
+            StellarSdk.xdr.ScVal.scvBytes(Buffer.from(note.commitment, "hex")),
+            StellarSdk.nativeToScVal(BigInt(stroops), { type: "i128" }),
+          ],
+          address,
+        );
 
-      setEstimatedFee(tx.fee.toString());
-      setPendingTx(tx);
-      pendingNoteRef.current = note;
-      setConfirmStroops(stroops);
-      setShowConfirm(true);
-    } catch (err) {
-      console.error("Deposit error:", err);
-      toast(friendlyError(err), "error");
-    } finally {
-      setIsLoading(false);
-      setAmount("");
-    }
+        setEstimatedFee(tx.fee.toString());
+        setPendingTx(tx);
+        pendingNoteRef.current = note;
+        setConfirmStroops(stroops);
+        enterConfirm();
+      },
+      {
+        initialStep: "preparing",
+        onFinally: () => setAmount(""),
+      },
+    );
   }
 
   async function startOnRamp() {
     if (!address || !onRampDomain) return;
-    setIsLoading(true);
+    wizard.setLoading(true);
     try {
       setOnRampStatus("Opening secure on-ramp…");
       const callbackUrl = `${window.location.origin}/api/sep24-callback`;
@@ -279,12 +285,12 @@ export default function DepositPage() {
           if (SEP24_FAILURE_STATUSES.has(status)) throw new Error(`On-ramp deposit ${status}.`);
           window.setTimeout(() => void poll(), 5000);
         } catch (err) {
-          setOnRampStatus(""); setIsLoading(false); toast(friendlyError(err), "error");
+          setOnRampStatus(""); wizard.setLoading(false); wizard.fail(err);
         }
       };
       window.setTimeout(() => void poll(), 3000);
     } catch (err) {
-      setOnRampStatus(""); setIsLoading(false); toast(friendlyError(err), "error");
+      setOnRampStatus(""); wizard.setLoading(false); wizard.fail(err);
     }
   }
 
@@ -295,36 +301,37 @@ export default function DepositPage() {
   async function signAndSubmit() {
     const note = pendingNoteRef.current;
     if (!pendingTx || !address || !note) return;
-    setIsLoading(true);
-    try {
-      const signedXdr = await signTransaction(pendingTx.toXDR());
-      toast("Sending to the network…");
-      await submitTransaction(signedXdr);
 
-      // Store first, then settle the leaf index from the chain: the note is
-      // the only key to the funds, so it must exist locally before anything
-      // that can fail.
-      saveNote(note);
-      const leafIndex = await fetchLeafIndex(note);
-      if (leafIndex !== null) {
-        setNoteLeafIndex(note.commitment, leafIndex);
-        recordDeposit(note, leafIndex);
-      }
-      setSessionNotes([{ ...note, leafIndex: leafIndex ?? PENDING_LEAF_INDEX }]);
+    await wizard.run(
+      async () => {
+        const signedXdr = await signTransaction(pendingTx.toXDR());
+        toast("Sending to the network…");
+        await submitTransaction(signedXdr);
 
-      toast(
-        `${formatAmount(note.amount)} is now shielded — save your note below!`,
-        "success",
-      );
-    } catch (err) {
-      console.error("Deposit error:", err);
-      toast(friendlyError(err), "error");
-    } finally {
-      setIsLoading(false);
-      setShowConfirm(false);
-      setPendingTx(null);
-      pendingNoteRef.current = null;
-    }
+        // Store first, then settle the leaf index from the chain: the note is
+        // the only key to the funds, so it must exist locally before anything
+        // that can fail.
+        saveNote(note);
+        const leafIndex = await fetchLeafIndex(note);
+        if (leafIndex !== null) {
+          setNoteLeafIndex(note.commitment, leafIndex);
+          recordDeposit(note, leafIndex);
+        }
+        setSessionNotes([{ ...note, leafIndex: leafIndex ?? PENDING_LEAF_INDEX }]);
+
+        toast(
+          `${formatAmount(note.amount)} is now shielded — save your note below!`,
+          "success",
+        );
+      },
+      {
+        initialStep: "submitting",
+        onFinally: () => {
+          setPendingTx(null);
+          pendingNoteRef.current = null;
+        },
+      },
+    );
   }
 
   function copyText(text: string, key: string) {
@@ -349,7 +356,7 @@ export default function DepositPage() {
     URL.revokeObjectURL(url);
   }
 
-  if (!address) {
+  if (wizard.wallet.isGated) {
     return (
       <ConnectGate
         title="Deposit"
@@ -609,9 +616,10 @@ export default function DepositPage() {
           onCancel={() => {
             // Discard the staged transaction and note: nothing was signed or
             // submitted, so these must not leak into a later confirmation.
-            setShowConfirm(false);
-            setPendingTx(null);
-            pendingNoteRef.current = null;
+            wizard.cancelConfirm(() => {
+              setPendingTx(null);
+              pendingNoteRef.current = null;
+            });
           }}
           onConfirm={signAndSubmit}
         />
