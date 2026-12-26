@@ -16,7 +16,10 @@ export interface ProgressStepsProps {
  */
 export function ProgressSteps({ label, steps, current }: ProgressStepsProps) {
   const currentIndex = steps.indexOf(current);
-  const progress = Math.round(((currentIndex + 1) / steps.length) * 100);
+  const progress =
+    steps.length === 0 || currentIndex < 0
+      ? 0
+      : Math.round(((currentIndex + 1) / steps.length) * 100);
 
   return (
     <div className="rounded-xl bg-zinc-800/80 p-4">
