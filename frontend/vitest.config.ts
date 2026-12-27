@@ -5,6 +5,14 @@ export default defineConfig({
   test: {
     environment: "node",
     setupFiles: ["./src/lib/test-setup.ts"],
+    coverage: {
+      include: [
+        "src/lib/**/*.{ts,tsx}",
+        "src/components/**/*.{ts,tsx}",
+        "src/app/**/*.{ts,tsx}",
+      ],
+      exclude: ["**/*.test.*", "**/*.spec.*", "src/lib/test-setup.ts"],
+    },
   },
   resolve: {
     alias: [
